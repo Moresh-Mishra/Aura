@@ -1,4 +1,6 @@
 
+from src.verification.action_request import ActionRequest
+
 # Actions that can execute without an additional confirmation
 AUTO_ALLOWED_ACTIONS = {
     "scroll",
@@ -11,6 +13,7 @@ AUTO_ALLOWED_ACTIONS = {
 # Actions requiring explicit user approval
 CONFIRMATION_REQUIRED_ACTIONS = {
     "click",
+    "click_and_observe",
     "type_text",
     "press_key",
     "hotkey",
@@ -27,16 +30,26 @@ PROHIBITED_ACTIONS = {
 }
 
 
-def evaluate_action(action):
+def evaluate_action(request: ActionRequest) -> dict:
     """
-    Evaluate whether an action is allowed, requires approval,
+    Evaluate whether an ActionRequest is allowed, requires approval,
     or is prohibited.
     """
+
+    if not isinstance(request, ActionRequest):
+        return {
+            "decision": "blocked",
+            "reason": "Expected an ActionRequest object.",
+            "action": None,
+        }
+
+    action = request.action
 
     if not isinstance(action, str) or not action.strip():
         return {
             "decision": "blocked",
-            "reason": "Invalid action name."
+            "reason": "Invalid action name.",
+            "action": action
         }
 
     action = action.strip().casefold()
@@ -48,7 +61,8 @@ def evaluate_action(action):
     ):
         return {
             "decision": "blocked",
-            "reason": "Kernel-level operations are prohibited."
+            "reason": "Kernel-level operations are prohibited.",
+            "action": action,
         }
 
     # 2. Actions requiring user confirmation
@@ -56,7 +70,7 @@ def evaluate_action(action):
         return {
             "decision": "confirmation_required",
             "reason": "This action requires explicit user approval.",
-            "action": action
+            "action": action,
         }
 
     # 3. Automatically permitted actions
@@ -64,33 +78,32 @@ def evaluate_action(action):
         return {
             "decision": "allowed",
             "reason": "Action is permitted by the current policy.",
-            "action": action
+            "action": action,
         }
 
     # 4. Fail closed for unknown actions
     return {
         "decision": "blocked",
         "reason": "Action is not registered in the safety policy.",
-        "action": action
+        "action": action,
     }
 
 
 if __name__ == "__main__":
 
-    test_actions = [
-        "scroll",
-        "click",
-        "type_text",
-        "hotkey",
-        "open_application",
-        "load_kernel_driver",
-        "unknown_action"
+    test_requests = [
+        ActionRequest(action="scroll", parameters={"amount": -3}),
+        ActionRequest(action="click", target={"text": "Save"}),
+        ActionRequest(action="type_text", target={"text": "Search"}, parameters={"text": "hello"}),
+        ActionRequest(action="hotkey", parameters={"keys": ["ctrl", "c"]}),
+        ActionRequest(action="open_application", parameters={"application": "notepad"}),
+        ActionRequest(action="load_kernel_driver"),
+        ActionRequest(action="unknown_action"),
     ]
 
-    for action in test_actions:
-
+    for request in test_requests:
         print(
-            action,
+            request.action,
             "->",
-            evaluate_action(action)
+            evaluate_action(request),
         )

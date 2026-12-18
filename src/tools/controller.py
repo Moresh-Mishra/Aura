@@ -2,8 +2,11 @@ import win32gui
 import re
 import time
 
+from typing import Optional
+
 from src.perception.screen_context import get_screen_context
 from src.safety.action_policy import evaluate_action
+from src.safety.approval import ApprovalProvider, request_approval
 
 from .mouse import (
     click_mouse,
@@ -30,7 +33,11 @@ from src.tools.keyboard import (
     press_hotkey
 )
 
-from src.verification.verifier import verify_outcome, verify_text_present
+from src.verification.verifier import (
+    verify_outcome,
+    verify_screen_change,
+    verify_text_present,
+)
 from src.tools.applications import launch_application
 
 from src.tools.window_manager import (
@@ -46,90 +53,19 @@ def get_active_elements():
 
     return context["ui_elements"]
 
-def find_element(element_id):
-    """Find an element using its current detection ID."""
+def find_element(context, element_id):
+    """Find a UI element in an existing screen context by its detection ID."""
 
-    elements = get_active_elements()
-
-    for element in elements:
-        if element.element_id == element_id:
+    for element in context["ui_elements"]:
+        if element.get("element_id") == element_id:
             return element
 
     raise ValueError(f"UI element not found: {element_id}")
 
 
-def click_element(element_id):
-    """Click the center of a detected UI element."""
+def _click_ui_element_dict(element):
+    """Validate and click the center of a serialized UI element dict."""
 
-    element = find_element(element_id)
-
-    if not element.attributes.get("visible", True):
-        raise ValueError("Element is not visible.")
-
-    if not element.attributes.get("enabled", True):
-        raise ValueError("Element is disabled.")
-
-    center_x, center_y = element.center
-
-    click_mouse(
-        x=int(center_x),
-        y=int(center_y)
-    )
-
-    return {
-        "action": "click",
-        "element_id": element.element_id,
-        "element_text": element.text,
-        "coordinates": {
-            "x": int(center_x),
-            "y": int(center_y)
-        },
-        "success": True
-    }
-
-
-def find_elements_by_text(context, text, element_type=None):
-    """
-    Search UI elements from an existing screen context.
-    """
-
-    matches = []
-
-    for element in context["ui_elements"]:
-
-        element_text = element.get("text")
-
-        if not element_text:
-            continue
-
-        if element_text.strip().casefold() != text.strip().casefold():
-            continue
-
-        if element_type and element["element_type"] != element_type:
-            continue
-
-        matches.append(element)
-
-    return matches
-
-
-def click_element_by_text(context, text, element_type="button"):
-
-    matches = find_elements_by_text(
-        context,
-        text,
-        element_type
-    )
-
-    if not matches:
-        raise ValueError(f"Element not found: {text}")
-
-    if len(matches) > 1:
-        raise ValueError(
-            f"Multiple elements found with text: {text}"
-        )
-
-    element = matches[0]
     attributes = element["attributes"]
 
     if not attributes.get("visible", True):
@@ -157,65 +93,168 @@ def click_element_by_text(context, text, element_type="button"):
     }
 
 
+def _click_element(context, element_id):
+    """Click the center of a detected UI element by element_id."""
 
-def execute_action(request, *, user_approved=False):
+    element = find_element(context, element_id)
+    return _click_ui_element_dict(element)
+
+
+def find_elements_by_text(context, text, element_type=None):
     """
-    Execute an ActionRequest and verify its expected outcome.
-    Currently supports click and type_text actions.
+    Search UI elements from an existing screen context.
+    """
+
+    matches = []
+
+    for element in context["ui_elements"]:
+
+        element_text = element.get("text")
+
+        if not element_text:
+            continue
+
+        if element_text.strip().casefold() != text.strip().casefold():
+            continue
+
+        if element_type and element["element_type"] != element_type:
+            continue
+
+        matches.append(element)
+
+    return matches
+
+
+def _click_element_by_text(context, text, element_type="button"):
+
+    matches = find_elements_by_text(
+        context,
+        text,
+        element_type
+    )
+
+    if not matches:
+        raise ValueError(f"Element not found: {text}")
+
+    if len(matches) > 1:
+        raise ValueError(
+            f"Multiple elements found with text: {text}"
+        )
+
+    return _click_ui_element_dict(matches[0])
+
+
+
+def _extract_click_target(request: ActionRequest):
+    """Validate and extract target text and element type for click actions."""
+    if not request.target:
+        raise ValueError("Click action requires a target.")
+
+    target_text = request.target.get("text")
+    element_type = request.target.get("element_type", "button")
+
+    if not target_text:
+        raise ValueError("Target text is required.")
+
+    return target_text, element_type
+
+
+def execute_action(
+    request,
+    *,
+    approval_provider: Optional[ApprovalProvider] = None,
+):
+    """
+    Execute an ActionRequest after policy evaluation and user approval,
+    then verify its expected outcome.
     """
 
     if not isinstance(request, ActionRequest):
         raise TypeError("Expected an ActionRequest object.")
 
-    if not isinstance(user_approved, bool):
-        raise TypeError("user_approved must be a boolean.")
-
     # Evaluate permissions before executing anything
-    permission = evaluate_action(request.action)
+    policy_result = evaluate_action(request)
+    decision = policy_result["decision"]
 
-    if permission["decision"] == "blocked":
-
+    if decision == "blocked":
         return {
-            "permission": permission,
+            "permission": policy_result,
             "execution": {
-                "status": "blocked"
-            }
+                "status": "blocked",
+                "reason": policy_result.get("reason", "Action is blocked."),
+                "action": request.action,
+            },
         }
 
-    if (
-        permission["decision"] == "confirmation_required"
-        and user_approved is not True
-    ):
+    if decision == "confirmation_required":
+        approval = request_approval(request, provider=approval_provider)
 
-        return {
-            "permission": permission,
-            "execution": {
-                "status": "not_executed",
-                "reason": "Waiting for user approval."
+        if not approval.approved:
+            return {
+                "permission": policy_result,
+                "approval": {
+                    "outcome": approval.outcome.value,
+                    "reason": approval.reason,
+                },
+                "execution": {
+                    "status": "not_executed",
+                    "reason": approval.reason,
+                    "action": request.action,
+                },
             }
+
+    elif decision != "allowed":
+        return {
+            "permission": policy_result,
+            "execution": {
+                "status": "blocked",
+                "reason": f"Unsupported policy decision: {decision}",
+                "action": request.action,
+            },
         }
     # 1. Capture environment before the action
     before_context = get_screen_context()
 
     # 2. Execute the requested action
     if request.action == "click":
-
         if not request.target:
             raise ValueError("Click action requires a target.")
 
-        target_text = request.target.get("text")
-        element_type = request.target.get(
-            "element_type", "button"
-        )
+        element_id = request.target.get("element_id")
+        source = request.target.get("source")
 
-        if not target_text:
-            raise ValueError("Target text is required.")
+        if source not in (None, "accessibility", "ocr"):
+            raise ValueError(f"Unsupported click target source: {source}")
 
-        action_result = click_element_by_text(
+        if element_id is not None:
+            if not isinstance(element_id, str) or not element_id.strip():
+                raise ValueError("element_id must be a non-empty string.")
+            action_result = _click_element(before_context, element_id)
+        elif source == "ocr":
+            target_text = request.target.get("text")
+            if not isinstance(target_text, str) or not target_text.strip():
+                raise ValueError("Target text is required for OCR clicks.")
+            action_result = _click_ocr_target(before_context, target_text)
+        else:
+            target_text, element_type = _extract_click_target(request)
+            action_result = _click_element_by_text(
+                before_context,
+                target_text,
+                element_type
+            )
+
+    elif request.action == "click_and_observe":
+        target_text, element_type = _extract_click_target(request)
+        observe_result = click_and_observe(
             before_context,
             target_text,
             element_type
         )
+
+        if request.expected_outcome is None:
+            return observe_result
+
+        action_result = observe_result["action"]
 
     elif request.action == "scroll":
           amount = request.parameters.get("amount")
@@ -268,7 +307,7 @@ def execute_action(request, *, user_approved=False):
                 "Typing target must be an input or text editor."
             )
         # Locate and focus the input
-        focus_result = click_element_by_text(
+        focus_result = _click_element_by_text(
             before_context,
             target_text,
             element_type
@@ -578,7 +617,7 @@ def find_target(context, text, element_type=None):
     }
 
 
-def click_ocr_target(context, text):
+def _click_ocr_target(context, text):
     """
     Click a uniquely identified OCR text target.
     This clicks visible text, not necessarily an interactive control.
@@ -613,68 +652,10 @@ def click_ocr_target(context, text):
     }
 
 
-def verify_screen_change(before_context, after_context):
-    """
-    Compare two screen contexts and identify observable changes.
-    This detects changes, not whether the intended action succeeded.
-    """
-
-    def get_ui_signature(context):
-
-        return {
-            (
-                element["element_type"],
-                (element.get("text") or "").strip(),
-                element["bounds"]["x"],
-                element["bounds"]["y"],
-                element["bounds"]["width"],
-                element["bounds"]["height"]
-            )
-            for element in context["ui_elements"]
-        }
-
-    before_ui = get_ui_signature(before_context)
-    after_ui = get_ui_signature(after_context)
-
-    added_elements = after_ui - before_ui
-    removed_elements = before_ui - after_ui
-
-    before_ocr = {
-        line["text"].strip()
-        for line in before_context["ocr_lines"]
-    }
-
-    after_ocr = {
-        line["text"].strip()
-        for line in after_context["ocr_lines"]
-    }
-
-    added_lines = after_ocr - before_ocr
-    removed_lines = before_ocr - after_ocr
-
-    screen_changed = bool(
-        added_elements or
-        removed_elements or
-        added_lines or
-        removed_lines
-    )
-
-    return {
-        "status": (
-            "screen_changed"
-            if screen_changed
-            else "no_detectable_change"
-        ),
-        "ui_elements_added": len(added_elements),
-        "ui_elements_removed": len(removed_elements),
-        "ocr_lines_added": len(added_lines),
-        "ocr_lines_removed": len(removed_lines)
-    }
-
 def click_and_observe(context, text, element_type="button"):
 
     # Execute the action using the existing snapshot
-    action_result = click_element_by_text(
+    action_result = _click_element_by_text(
         context,
         text,
         element_type
@@ -756,20 +737,16 @@ def inspect_outline_layout(context):
 
 if __name__ == "__main__":
     request = ActionRequest(
-    action="drag",
+        action="drag",
+        parameters={
+            "start_x": 10,
+            "start_y": 10,
+            "end_x": 100,
+            "end_y": 100,
+        },
+    )
 
-    parameters={
-        "start_x": 10,
-        "start_y": 10,
-        "end_x": 100,
-        "end_y": 100
-    }
-)
+    result = execute_action(request)
 
-result = execute_action(
-    request,
-    user_approved=True
-)
-
-print("\n========== WINDOW SWITCHING ==========")
-print(result)
+    print("\n========== ACTION EXECUTION ==========")
+    print(result)

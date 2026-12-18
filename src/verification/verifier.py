@@ -1,5 +1,106 @@
 
+import math
 from dataclasses import asdict, is_dataclass
+
+
+def _is_valid_number(value):
+    """Return True if value is a finite int or float (excluding bool)."""
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(value)
+    )
+
+
+def _extract_axis_position(element, axis):
+    """Safely extract a numeric coordinate for the given axis from element bounds."""
+    if not isinstance(element, dict):
+        return None
+
+    bounds = element.get("bounds")
+    if not isinstance(bounds, dict):
+        return None
+
+    position = bounds.get(axis)
+    if not _is_valid_number(position):
+        return None
+
+    return position
+
+
+def _has_valid_ui_elements(context):
+    """Return True if context is a dict containing a ui_elements list."""
+    return isinstance(context, dict) and isinstance(context.get("ui_elements"), list)
+
+
+def _has_valid_ocr_lines(context):
+    """Return True if context is a dict containing an ocr_lines list."""
+    return isinstance(context, dict) and isinstance(context.get("ocr_lines"), list)
+
+
+def _validate_target_config(expected):
+    """Validate target_text and optional element_type in an expected outcome dict."""
+    if not isinstance(expected, dict):
+        return None, None, {
+            "status": "uncertain",
+            "reason": "Invalid expected outcome",
+        }
+
+    target_text = expected.get("target_text")
+    element_type = expected.get("element_type")
+
+    if not isinstance(target_text, str) or not target_text.strip():
+        return None, None, {
+            "status": "uncertain",
+            "reason": "Target text is missing",
+        }
+
+    if element_type is not None and (
+        not isinstance(element_type, str) or not element_type.strip()
+    ):
+        return None, None, {
+            "status": "uncertain",
+            "reason": "Invalid element_type",
+        }
+
+    return target_text, element_type, None
+
+
+def find_matching_elements(context, text, element_type=None):
+    """
+    Find all UI elements matching accessible text (and optional element_type).
+    """
+
+    if not isinstance(context, dict):
+        return []
+
+    if not isinstance(text, str) or not text.strip():
+        return []
+
+    ui_elements = context.get("ui_elements")
+    if not isinstance(ui_elements, list):
+        return []
+
+    normalized_text = text.strip().casefold()
+    matches = []
+
+    for element in ui_elements:
+        if not isinstance(element, dict):
+            continue
+
+        element_text = element.get("text")
+        if not isinstance(element_text, str) or not element_text.strip():
+            continue
+
+        if element_text.strip().casefold() != normalized_text:
+            continue
+
+        if element_type and element.get("element_type") != element_type:
+            continue
+
+        matches.append(element)
+
+    return matches
 
 
 def find_unique_element(context, text, element_type=None):
@@ -7,29 +108,68 @@ def find_unique_element(context, text, element_type=None):
     Find exactly one UI element by its accessible text.
     """
 
-    matches = []
-
-    for element in context["ui_elements"]:
-
-        element_text = element.get("text")
-
-        if not element_text:
-            continue
-
-        if element_text.strip().casefold() != text.strip().casefold():
-            continue
-
-        if element_type and element["element_type"] != element_type:
-            continue
-
-        matches.append(element)
+    matches = find_matching_elements(context, text, element_type)
 
     if len(matches) != 1:
         return None
 
     return matches[0]
 
+def verify_element_disappeared(before_context, after_context, expected):
+    """
+    Verify whether a previously existing UI element disappeared.
+    """
 
+    target_text, element_type, error = _validate_target_config(expected)
+    if error is not None:
+        return error
+
+    if not _has_valid_ui_elements(before_context):
+        return {
+            "status": "uncertain",
+            "reason": "Before-context UI elements are missing or malformed.",
+        }
+
+    if not _has_valid_ui_elements(after_context):
+        return {
+            "status": "uncertain",
+            "reason": "After-context UI elements are missing or malformed.",
+        }
+
+    before_matches = find_matching_elements(
+        before_context, target_text, element_type
+    )
+
+    after_matches = find_matching_elements(
+        after_context, target_text, element_type
+    )
+
+    if len(before_matches) != 1:
+        return {
+            "status": "uncertain",
+            "reason": "Target was missing or ambiguous before the action."
+        }
+
+    if len(after_matches) == 0:
+        return {
+            "status": "verified",
+            "expected": "element_disappeared",
+            "target": target_text
+        }
+
+    if len(after_matches) == 1:
+        return {
+            "status": "failed",
+            "expected": "element_disappeared",
+            "target": target_text,
+            "reason": "Target is still present."
+        }
+
+    return {
+        "status": "uncertain",
+        "reason": "Target became ambiguous after the action."
+    }
+    
 def verify_element_position_changed(
     before_context,
     after_context,
@@ -39,18 +179,51 @@ def verify_element_position_changed(
     Verify whether a UI element moved between two observations.
     """
 
-    target_text = expected.get("target_text")
-    element_type = expected.get("element_type")
+    target_text, element_type, error = _validate_target_config(expected)
+    if error is not None:
+        return error
 
-    options = expected.get("options", {})
+    if not _has_valid_ui_elements(before_context):
+        return {
+            "status": "uncertain",
+            "reason": "Before-context UI elements are missing or malformed.",
+        }
+
+    if not _has_valid_ui_elements(after_context):
+        return {
+            "status": "uncertain",
+            "reason": "After-context UI elements are missing or malformed.",
+        }
+
+    options = expected.get("options")
+    if options is None:
+        options = {}
+    elif not isinstance(options, dict):
+        return {
+            "status": "uncertain",
+            "reason": "Invalid verification options."
+        }
 
     axis = options.get("axis", "y")
     minimum_delta = options.get("minimum_delta", 1)
+    direction = options.get("direction", "any")
 
     if axis not in ("x", "y"):
         return {
             "status": "uncertain",
             "reason": "Invalid position axis"
+        }
+
+    if not _is_valid_number(minimum_delta) or minimum_delta <= 0:
+        return {
+            "status": "uncertain",
+            "reason": "Invalid minimum_delta: must be a positive number."
+        }
+
+    if direction not in ("positive", "negative", "any"):
+        return {
+            "status": "uncertain",
+            "reason": "Invalid movement direction: must be positive, negative, or any."
         }
 
     before_element = find_unique_element(
@@ -71,18 +244,30 @@ def verify_element_position_changed(
             "reason": "Target was missing or ambiguous"
         }
 
-    before_position = before_element["bounds"][axis]
-    after_position = after_element["bounds"][axis]
+    before_position = _extract_axis_position(before_element, axis)
+    after_position = _extract_axis_position(after_element, axis)
+
+    if before_position is None or after_position is None:
+        return {
+            "status": "uncertain",
+            "reason": "Element bounds are missing or malformed."
+        }
 
     delta = after_position - before_position
 
-    verified = abs(delta) >= minimum_delta
+    if direction == "positive":
+        verified = delta >= minimum_delta
+    elif direction == "negative":
+        verified = delta <= -minimum_delta
+    else:
+        verified = abs(delta) >= minimum_delta
 
     return {
         "status": "verified" if verified else "failed",
         "expected": "element_position_changed",
         "target": target_text,
         "axis": axis,
+        "direction": direction,
         "before": before_position,
         "after": after_position,
         "delta": delta,
@@ -108,11 +293,43 @@ def verify_outcome(
             "reason": "Invalid expected outcome"
         }
 
+    if not isinstance(after_context, dict):
+        return {
+            "status": "uncertain",
+            "reason": "Invalid after_context: expected a dictionary."
+        }
+
+    if before_context is not None and not isinstance(before_context, dict):
+        return {
+            "status": "uncertain",
+            "reason": "Invalid before_context: expected a dictionary."
+        }
+
     kind = expected_outcome.get("kind")
+
+    if kind in ("element_position_changed", "element_disappeared", "screen_changed"):
+        if not isinstance(before_context, dict):
+            return {
+                "status": "uncertain",
+                "reason": "Invalid before_context: expected a dictionary."
+            }
 
     if kind == "element_position_changed":
 
         return verify_element_position_changed(
+            before_context,
+            after_context,
+            expected_outcome
+        )
+
+    if kind == "element_present":
+        return verify_element_present(
+            after_context,
+            expected_outcome
+        )
+
+    if kind == "element_disappeared":
+        return verify_element_disappeared(
             before_context,
             after_context,
             expected_outcome
@@ -124,12 +341,75 @@ def verify_outcome(
             expected_outcome
         )
 
+    if kind == "screen_changed":
+        return verify_screen_change(
+            before_context,
+            after_context
+        )
+
     return {
         "status": "uncertain",
         "reason": f"Unsupported verification strategy: {kind}"
     }
 
+
+def verify_element_present(after_context, expected):
+    """
+    Verify that exactly one matching UI element exists in after_context.
+    """
+
+    target_text, element_type, error = _validate_target_config(expected)
+    if error is not None:
+        return error
+
+    if not _has_valid_ui_elements(after_context):
+        return {
+            "status": "uncertain",
+            "reason": "After-context UI elements are missing or malformed."
+        }
+
+    matches = find_matching_elements(
+        after_context,
+        target_text,
+        element_type
+    )
+
+    if len(matches) == 1:
+        return {
+            "status": "verified",
+            "expected": "element_present",
+            "target": target_text,
+            "element_type": matches[0].get("element_type"),
+            "match_count": 1,
+        }
+
+    if not matches:
+        return {
+            "status": "failed",
+            "expected": "element_present",
+            "target": target_text,
+            "element_type": element_type,
+            "match_count": 0,
+            "reason": "Expected element was not found.",
+        }
+
+    return {
+        "status": "uncertain",
+        "expected": "element_present",
+        "target": target_text,
+        "element_type": element_type,
+        "match_count": len(matches),
+        "reason": "Multiple matching elements were found.",
+    }
+
 def verify_text_present(after_context, expected):
+    """Verify whether expected text is detected in after_context OCR lines."""
+
+    if not isinstance(expected, dict):
+        return {
+            "status": "uncertain",
+            "reason": "Invalid expected outcome"
+        }
 
     expected_text = expected.get("expected_value")
 
@@ -139,14 +419,27 @@ def verify_text_present(after_context, expected):
             "reason": "Expected text is missing"
         }
 
+    if not _has_valid_ocr_lines(after_context):
+        return {
+            "status": "uncertain",
+            "expected_text": expected_text,
+            "reason": "After-context OCR lines are missing or malformed."
+        }
+
     expected_text = " ".join(
         expected_text.split()
     ).casefold()
 
-    for line in after_context.get("ocr_lines", []):
+    for line in after_context["ocr_lines"]:
+        if not isinstance(line, dict):
+            continue
+
+        line_text = line.get("text")
+        if not isinstance(line_text, str):
+            continue
 
         detected_text = " ".join(
-            line.get("text", "").split()
+            line_text.split()
         ).casefold()
 
         if expected_text in detected_text:
@@ -160,6 +453,88 @@ def verify_text_present(after_context, expected):
         "status": "uncertain",
         "expected_text": expected_text,
         "reason": "Expected text was not detected by OCR"
+    }
+
+
+def verify_screen_change(before_context, after_context):
+    """
+    Compare two screen contexts and identify observable changes.
+    This detects changes, not whether the intended action succeeded.
+    """
+
+    if not _has_valid_ui_elements(before_context) or not _has_valid_ocr_lines(before_context):
+        return {
+            "status": "uncertain",
+            "reason": "Before-context UI elements or OCR lines are missing or malformed.",
+        }
+
+    if not _has_valid_ui_elements(after_context) or not _has_valid_ocr_lines(after_context):
+        return {
+            "status": "uncertain",
+            "reason": "After-context UI elements or OCR lines are missing or malformed.",
+        }
+
+    def get_ui_signature(context):
+        signatures = set()
+        for element in context["ui_elements"]:
+            if not isinstance(element, dict):
+                continue
+            bounds = element.get("bounds")
+            if not isinstance(bounds, dict):
+                continue
+            element_text = element.get("text")
+            text_value = element_text.strip() if isinstance(element_text, str) else ""
+            signatures.add(
+                (
+                    element.get("element_type"),
+                    text_value,
+                    bounds.get("x"),
+                    bounds.get("y"),
+                    bounds.get("width"),
+                    bounds.get("height"),
+                )
+            )
+        return signatures
+
+    def get_ocr_signature(context):
+        lines = set()
+        for line in context["ocr_lines"]:
+            if not isinstance(line, dict):
+                continue
+            line_text = line.get("text")
+            if isinstance(line_text, str):
+                lines.add(line_text.strip())
+        return lines
+
+    before_ui = get_ui_signature(before_context)
+    after_ui = get_ui_signature(after_context)
+
+    added_elements = after_ui - before_ui
+    removed_elements = before_ui - after_ui
+
+    before_ocr = get_ocr_signature(before_context)
+    after_ocr = get_ocr_signature(after_context)
+
+    added_lines = after_ocr - before_ocr
+    removed_lines = before_ocr - after_ocr
+
+    screen_changed = bool(
+        added_elements
+        or removed_elements
+        or added_lines
+        or removed_lines
+    )
+
+    return {
+        "status": (
+            "screen_changed"
+            if screen_changed
+            else "no_detectable_change"
+        ),
+        "ui_elements_added": len(added_elements),
+        "ui_elements_removed": len(removed_elements),
+        "ocr_lines_added": len(added_lines),
+        "ocr_lines_removed": len(removed_lines),
     }
 
 if __name__ == "__main__":
