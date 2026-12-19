@@ -50,6 +50,43 @@ def click_mouse(
     return get_mouse_position()
 
 
+def double_click_mouse(
+    x=None,
+    y=None,
+    button="left",
+    interval=0.1,
+):
+    """Double-click at the current cursor position or specified coordinates."""
+    if button not in ("left", "right", "middle"):
+        raise ValueError("Invalid Mouse Button")
+
+    if (x is None) != (y is None):
+        raise ValueError("Both x and y are required")
+
+    if (
+        isinstance(interval, bool)
+        or not isinstance(interval, (int, float))
+        or interval < 0
+    ):
+        raise ValueError("Invalid double-click interval")
+
+    if x is not None:
+        move_mouse(x, y)
+
+    pyautogui.doubleClick(
+        button=button,
+        interval=interval,
+    )
+
+    pos = get_mouse_position()
+    return {
+        "action": "double_click",
+        "button": button,
+        "coordinates": pos,
+        "success": True,
+    }
+
+
 def scroll_mouse(amount, axis="vertical", x=None, y=None):
     """
     Scroll at the current cursor position or specified coordinates.
@@ -176,6 +213,6 @@ if __name__ == "__main__":
 
     time.sleep(3)
 
-    result = drag_mouse(10,10,100,100)
+    result = double_click_mouse(100,100)
 
     print(result)

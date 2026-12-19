@@ -1,6 +1,10 @@
 
 import math
+import re
 from dataclasses import asdict, is_dataclass
+
+VALID_MATCH_MODES = ("exact", "partial", "contains")
+_TITLE_SEPARATOR_RE = re.compile(r"\s+(?:-|–|—|\|)\s+")
 
 
 def _is_valid_number(value):
@@ -38,10 +42,67 @@ def _has_valid_ocr_lines(context):
     return isinstance(context, dict) and isinstance(context.get("ocr_lines"), list)
 
 
+def _tokenize_text(text: str) -> list[str]:
+    """Extract normalized alphanumeric tokens from UI text."""
+    return re.findall(r"[a-z0-9]+", text.casefold())
+
+
+def match_ui_text(element_text: str, query_text: str, match_mode: str = "partial"):
+    """
+    Compare an element's accessible text against a query string.
+
+    Returns:
+        "exact" for normalized exact equality,
+        "partial" for token/base-segment partial matches,
+        or None if there is no match.
+    """
+    if not isinstance(element_text, str) or not isinstance(query_text, str):
+        return None
+
+    if match_mode not in VALID_MATCH_MODES:
+        raise ValueError(f"Unsupported match_mode: {match_mode}")
+
+    norm_element = " ".join(element_text.split()).casefold()
+    norm_query = " ".join(query_text.split()).casefold()
+
+    if not norm_element or not norm_query:
+        return None
+
+    if norm_element == norm_query:
+        return "exact"
+
+    if match_mode == "exact":
+        return None
+
+    if match_mode == "contains":
+        return "partial" if norm_query in norm_element else None
+
+    elem_tokens = _tokenize_text(norm_element)
+    query_tokens = _tokenize_text(norm_query)
+
+    if not elem_tokens or not query_tokens:
+        return None
+
+    # Contiguous whole-word token match (e.g. "Brave" -> "Brave Beta", "Brave - 1 running window pinned")
+    if len(query_tokens) <= len(elem_tokens):
+        for i in range(len(elem_tokens) - len(query_tokens) + 1):
+            if elem_tokens[i:i + len(query_tokens)] == query_tokens:
+                return "partial"
+
+    # Base-name prefix match (e.g. "Brave Browser" -> "Brave - 1 running window pinned" or "Brave")
+    base_segment = _TITLE_SEPARATOR_RE.split(element_text.strip(), maxsplit=1)[0]
+    base_tokens = _tokenize_text(base_segment)
+    if base_tokens and len(base_tokens) <= len(query_tokens):
+        if query_tokens[:len(base_tokens)] == base_tokens:
+            return "partial"
+
+    return None
+
+
 def _validate_target_config(expected):
-    """Validate target_text and optional element_type in an expected outcome dict."""
+    """Validate target_text, optional element_type, and optional match options."""
     if not isinstance(expected, dict):
-        return None, None, {
+        return None, None, "partial", None, {
             "status": "uncertain",
             "reason": "Invalid expected outcome",
         }
@@ -50,7 +111,7 @@ def _validate_target_config(expected):
     element_type = expected.get("element_type")
 
     if not isinstance(target_text, str) or not target_text.strip():
-        return None, None, {
+        return None, None, "partial", None, {
             "status": "uncertain",
             "reason": "Target text is missing",
         }
@@ -58,17 +119,46 @@ def _validate_target_config(expected):
     if element_type is not None and (
         not isinstance(element_type, str) or not element_type.strip()
     ):
-        return None, None, {
+        return None, None, "partial", None, {
             "status": "uncertain",
             "reason": "Invalid element_type",
         }
 
-    return target_text, element_type, None
+    options = expected.get("options")
+    if options is None:
+        options = {}
+    elif not isinstance(options, dict):
+        return None, None, "partial", None, {
+            "status": "uncertain",
+            "reason": "Invalid verification options.",
+        }
+
+    match_mode = options.get("match_mode", "partial")
+    if match_mode not in VALID_MATCH_MODES:
+        return None, None, "partial", None, {
+            "status": "uncertain",
+            "reason": f"Invalid match_mode: must be one of {VALID_MATCH_MODES}.",
+        }
+
+    scope = options.get("scope")
+    if scope is not None and (not isinstance(scope, str) or not scope.strip()):
+        return None, None, "partial", None, {
+            "status": "uncertain",
+            "reason": "Invalid target scope.",
+        }
+
+    return target_text, element_type, match_mode, scope, None
 
 
-def find_matching_elements(context, text, element_type=None):
+def find_matching_elements(
+    context,
+    text,
+    element_type=None,
+    match_mode="partial",
+    scope=None,
+):
     """
-    Find all UI elements matching accessible text (and optional element_type).
+    Find all UI elements matching accessible text (and optional element_type/scope).
     """
 
     if not isinstance(context, dict):
@@ -77,11 +167,13 @@ def find_matching_elements(context, text, element_type=None):
     if not isinstance(text, str) or not text.strip():
         return []
 
+    if match_mode not in VALID_MATCH_MODES:
+        raise ValueError(f"Unsupported match_mode: {match_mode}")
+
     ui_elements = context.get("ui_elements")
     if not isinstance(ui_elements, list):
         return []
 
-    normalized_text = text.strip().casefold()
     matches = []
 
     for element in ui_elements:
@@ -92,23 +184,40 @@ def find_matching_elements(context, text, element_type=None):
         if not isinstance(element_text, str) or not element_text.strip():
             continue
 
-        if element_text.strip().casefold() != normalized_text:
+        if match_ui_text(element_text, text, match_mode=match_mode) is None:
             continue
 
         if element_type and element.get("element_type") != element_type:
             continue
+
+        if scope:
+            attributes = element.get("attributes")
+            if not isinstance(attributes, dict) or attributes.get("scope") != scope:
+                continue
 
         matches.append(element)
 
     return matches
 
 
-def find_unique_element(context, text, element_type=None):
+def find_unique_element(
+    context,
+    text,
+    element_type=None,
+    match_mode="partial",
+    scope=None,
+):
     """
     Find exactly one UI element by its accessible text.
     """
 
-    matches = find_matching_elements(context, text, element_type)
+    matches = find_matching_elements(
+        context,
+        text,
+        element_type,
+        match_mode=match_mode,
+        scope=scope,
+    )
 
     if len(matches) != 1:
         return None
@@ -120,7 +229,7 @@ def verify_element_disappeared(before_context, after_context, expected):
     Verify whether a previously existing UI element disappeared.
     """
 
-    target_text, element_type, error = _validate_target_config(expected)
+    target_text, element_type, match_mode, scope, error = _validate_target_config(expected)
     if error is not None:
         return error
 
@@ -137,11 +246,11 @@ def verify_element_disappeared(before_context, after_context, expected):
         }
 
     before_matches = find_matching_elements(
-        before_context, target_text, element_type
+        before_context, target_text, element_type, match_mode=match_mode, scope=scope
     )
 
     after_matches = find_matching_elements(
-        after_context, target_text, element_type
+        after_context, target_text, element_type, match_mode=match_mode, scope=scope
     )
 
     if len(before_matches) != 1:
@@ -179,7 +288,7 @@ def verify_element_position_changed(
     Verify whether a UI element moved between two observations.
     """
 
-    target_text, element_type, error = _validate_target_config(expected)
+    target_text, element_type, match_mode, scope, error = _validate_target_config(expected)
     if error is not None:
         return error
 
@@ -195,14 +304,7 @@ def verify_element_position_changed(
             "reason": "After-context UI elements are missing or malformed.",
         }
 
-    options = expected.get("options")
-    if options is None:
-        options = {}
-    elif not isinstance(options, dict):
-        return {
-            "status": "uncertain",
-            "reason": "Invalid verification options."
-        }
+    options = expected.get("options") or {}
 
     axis = options.get("axis", "y")
     minimum_delta = options.get("minimum_delta", 1)
@@ -229,13 +331,17 @@ def verify_element_position_changed(
     before_element = find_unique_element(
         before_context,
         target_text,
-        element_type
+        element_type,
+        match_mode=match_mode,
+        scope=scope,
     )
 
     after_element = find_unique_element(
         after_context,
         target_text,
-        element_type
+        element_type,
+        match_mode=match_mode,
+        scope=scope,
     )
 
     if before_element is None or after_element is None:
@@ -358,7 +464,7 @@ def verify_element_present(after_context, expected):
     Verify that exactly one matching UI element exists in after_context.
     """
 
-    target_text, element_type, error = _validate_target_config(expected)
+    target_text, element_type, match_mode, scope, error = _validate_target_config(expected)
     if error is not None:
         return error
 
@@ -371,7 +477,9 @@ def verify_element_present(after_context, expected):
     matches = find_matching_elements(
         after_context,
         target_text,
-        element_type
+        element_type,
+        match_mode=match_mode,
+        scope=scope,
     )
 
     if len(matches) == 1:

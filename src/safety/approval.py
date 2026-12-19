@@ -84,21 +84,22 @@ def _summarize_action(request: ActionRequest) -> str:
     target = request.target or {}
     params = request.parameters or {}
 
-    if action in ("click", "click_and_observe"):
+    if action in ("click", "double_click", "click_and_observe"):
         element_type = target.get("element_type", "element")
         label = target.get("text")
         element_id = target.get("element_id")
         source = target.get("source")
+        verb = "Double-click" if action == "double_click" else "Click"
         suffix = " and observe changes" if action == "click_and_observe" else ""
 
         if element_id:
-            return f'Click element id "{element_id}"{suffix}'
+            return f'{verb} element id "{element_id}"{suffix}'
         if source == "ocr" and label:
-            return f'Click OCR text "{label}"{suffix}'
+            return f'{verb} OCR text "{label}"{suffix}'
         return (
-            f'Click {element_type} "{label}"{suffix}'
+            f'{verb} {element_type} "{label}"{suffix}'
             if label
-            else f"Click {element_type}{suffix}"
+            else f"{verb} {element_type}{suffix}"
         )
 
     if action == "type_text":

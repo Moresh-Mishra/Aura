@@ -13,6 +13,7 @@ AUTO_ALLOWED_ACTIONS = {
 # Actions requiring explicit user approval
 CONFIRMATION_REQUIRED_ACTIONS = {
     "click",
+    "double_click",
     "click_and_observe",
     "type_text",
     "press_key",
