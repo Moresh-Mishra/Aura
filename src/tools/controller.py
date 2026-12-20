@@ -205,10 +205,15 @@ def _validate_action_result(action_name: str, action_result) -> tuple[bool, str]
     if action_name == "type_text":
         focus = action_result.get("focus")
         typing = action_result.get("typing")
-        if not isinstance(focus, dict) or focus.get("success") is not True:
+        enter_result = action_result.get("enter")
+        if focus is not None and (not isinstance(focus, dict) or focus.get("success") is not True):
             return False, "Failed to focus target input."
         if not isinstance(typing, dict) or typing.get("success") is not True:
             return False, "Failed to type text into target input."
+        if enter_result is not None and (
+            not isinstance(enter_result, dict) or enter_result.get("success") is not True
+        ):
+            return False, "Failed to submit text with Enter."
         return True, ""
 
     if action_name == "open_application":
@@ -423,36 +428,44 @@ def execute_action(
             )
 
         elif action_name == "type_text":
-            if not request.target:
-                raise ValueError("Typing requires a target input.")
-
-            target_text = request.target.get("text")
-            element_type = request.target.get("element_type", "input")
             text_to_type = request.parameters.get("text")
+            press_enter = request.parameters.get("press_enter", False)
 
             if not isinstance(text_to_type, str) or not text_to_type:
                 raise ValueError("Text to type is required.")
 
-            if not target_text:
-                raise ValueError("Target input text is required.")
+            if not isinstance(press_enter, bool):
+                raise ValueError("press_enter must be a boolean.")
 
-            if element_type not in ("input", "text_editor"):
-                raise ValueError(
-                    "Typing target must be an input or text editor."
+            target_text = None
+            focus_result = None
+            if request.target is not None:
+                target_text = request.target.get("text")
+                element_type = request.target.get("element_type", "input")
+
+                if not target_text:
+                    raise ValueError("Target input text is required.")
+
+                if element_type not in ("input", "text_editor"):
+                    raise ValueError(
+                        "Typing target must be an input or text editor."
+                    )
+
+                focus_result = _click_element_by_text(
+                    before_context,
+                    target_text,
+                    element_type,
                 )
 
-            focus_result = _click_element_by_text(
-                before_context,
-                target_text,
-                element_type,
-            )
             typing_result = type_text(text_to_type)
+            enter_result = press_key("enter") if press_enter else None
 
             action_result = {
                 "action": "type_text",
                 "target": target_text,
                 "focus": focus_result,
                 "typing": typing_result,
+                "enter": enter_result,
             }
 
         elif action_name == "press_key":
