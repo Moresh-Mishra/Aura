@@ -6,17 +6,21 @@ pyautogui.FAILSAFE = True
 pyautogui.PAUSE = 0.2
 
 
-def press_key(key):
-    """Press a single keyboard key."""
+def press_key(key, presses=1):
+    """Press a single keyboard key one or more times."""
 
     if key not in pyautogui.KEYBOARD_KEYS:
         raise ValueError(f"Unsupported key: {key}")
 
-    pyautogui.press(key)
+    if isinstance(presses, bool) or not isinstance(presses, int) or presses <= 0:
+        raise ValueError("presses must be a positive integer.")
+
+    pyautogui.press(key, presses=presses, interval=0.05)
 
     return {
         "action": "press",
         "key": key,
+        "presses": presses,
         "success": True
     }
 

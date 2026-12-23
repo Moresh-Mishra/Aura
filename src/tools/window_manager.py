@@ -212,6 +212,69 @@ def set_window_state(hwnd, state):
     }
 
 
+_SHELL_WINDOW_CLASSES = {
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+}
+
+
+def show_desktop():
+    """
+    Minimize all non-shell visible application windows to expose the Desktop.
+    Idempotent (does not toggle windows back up like Win+D).
+    """
+    minimized_windows = []
+    desktop_hwnd = 0
+
+    for window in list_open_windows():
+        hwnd = window["handle"]
+        try:
+            class_name = win32gui.GetClassName(hwnd)
+        except Exception:
+            class_name = ""
+
+        if class_name in _SHELL_WINDOW_CLASSES:
+            continue
+
+        if window.get("is_minimized"):
+            continue
+
+        result = set_window_state(hwnd, "minimize")
+        if result.get("verified"):
+            minimized_windows.append(window["title"])
+
+    def _find_desktop(hwnd, _):
+        nonlocal desktop_hwnd
+        if desktop_hwnd:
+            return
+        try:
+            if (
+                win32gui.IsWindowVisible(hwnd)
+                and win32gui.GetClassName(hwnd) in ("Progman", "WorkerW")
+                and win32gui.FindWindowEx(hwnd, 0, "SHELLDLL_DefView", None)
+            ):
+                desktop_hwnd = hwnd
+        except Exception:
+            pass
+
+    win32gui.EnumWindows(_find_desktop, None)
+    if desktop_hwnd:
+        try:
+            win32gui.SetForegroundWindow(desktop_hwnd)
+        except Exception:
+            pass
+
+    return {
+        "action": "show_desktop",
+        "minimized_count": len(minimized_windows),
+        "minimized_windows": minimized_windows,
+        "desktop_handle": desktop_hwnd or None,
+        "success": True,
+    }
+
+
 if __name__ == "__main__":
 
     windows = find_windows_by_title("Brave")

@@ -447,6 +447,12 @@ def verify_outcome(
             expected_outcome
         )
 
+    if kind == "element_value_equals":
+        return verify_element_value_equals(
+            after_context,
+            expected_outcome
+        )
+
     if kind == "screen_changed":
         return verify_screen_change(
             before_context,
@@ -511,7 +517,7 @@ def verify_element_present(after_context, expected):
     }
 
 def verify_text_present(after_context, expected):
-    """Verify whether expected text is detected in after_context OCR lines."""
+    """Verify whether expected text is detected in after_context UIA elements or OCR lines."""
 
     if not isinstance(expected, dict):
         return {
@@ -527,40 +533,143 @@ def verify_text_present(after_context, expected):
             "reason": "Expected text is missing"
         }
 
-    if not _has_valid_ocr_lines(after_context):
+    has_ui = _has_valid_ui_elements(after_context)
+    has_ocr = _has_valid_ocr_lines(after_context)
+    if not has_ui and not has_ocr:
         return {
             "status": "uncertain",
             "expected_text": expected_text,
-            "reason": "After-context OCR lines are missing or malformed."
+            "reason": "After-context UI elements and OCR lines are missing or malformed."
         }
 
     expected_text = " ".join(
         expected_text.split()
     ).casefold()
 
-    for line in after_context["ocr_lines"]:
-        if not isinstance(line, dict):
-            continue
+    if has_ui:
+        for elem in after_context["ui_elements"]:
+            if not isinstance(elem, dict):
+                continue
+            attrs = elem.get("attributes") if isinstance(elem.get("attributes"), dict) else {}
+            for candidate in (elem.get("text"), attrs.get("value")):
+                if isinstance(candidate, str) and match_ui_text(candidate, expected_text, match_mode="contains"):
+                    return {
+                        "status": "verified",
+                        "expected_text": expected_text,
+                        "evidence": "accessibility"
+                    }
 
-        line_text = line.get("text")
-        if not isinstance(line_text, str):
-            continue
+    if has_ocr:
+        for line in after_context["ocr_lines"]:
+            if not isinstance(line, dict):
+                continue
 
-        detected_text = " ".join(
-            line_text.split()
-        ).casefold()
+            line_text = line.get("text")
+            if not isinstance(line_text, str):
+                continue
 
-        if expected_text in detected_text:
-            return {
-                "status": "verified",
-                "expected_text": expected_text,
-                "evidence": "ocr"
-            }
+            detected_text = " ".join(
+                line_text.split()
+            ).casefold()
+
+            if expected_text in detected_text:
+                return {
+                    "status": "verified",
+                    "expected_text": expected_text,
+                    "evidence": "ocr"
+                }
 
     return {
         "status": "uncertain",
         "expected_text": expected_text,
-        "reason": "Expected text was not detected by OCR"
+        "reason": "Expected text was not detected in UI elements or OCR"
+    }
+
+
+def verify_element_value_equals(after_context, expected):
+    """
+    Verify that a target input element (or exact OCR fallback) holds expected_value.
+    """
+    if not isinstance(expected, dict):
+        return {
+            "status": "uncertain",
+            "reason": "Invalid expected outcome",
+        }
+
+    expected_value = expected.get("expected_value")
+    if not isinstance(expected_value, str) or not expected_value.strip():
+        return {
+            "status": "uncertain",
+            "reason": "Expected value is missing",
+        }
+
+    expected_trimmed = expected_value.strip()
+    target_text = expected.get("target_text")
+    element_type = expected.get("element_type")
+
+    if _has_valid_ui_elements(after_context):
+        candidates = (
+            find_matching_elements(after_context, target_text, element_type)
+            if isinstance(target_text, str) and target_text.strip()
+            else [
+                elem
+                for elem in after_context["ui_elements"]
+                if isinstance(elem, dict)
+                and (not element_type or elem.get("element_type") == element_type)
+            ]
+        )
+
+        valued_candidates = [
+            elem
+            for elem in candidates
+            if isinstance(elem.get("attributes"), dict)
+            and isinstance(elem["attributes"].get("value"), str)
+        ]
+
+        if len(valued_candidates) == 1:
+            actual_value = valued_candidates[0]["attributes"]["value"].strip()
+            if actual_value == expected_trimmed:
+                return {
+                    "status": "verified",
+                    "expected": "element_value_equals",
+                    "expected_value": expected_trimmed,
+                    "actual_value": actual_value,
+                    "evidence": "uia_value",
+                }
+            return {
+                "status": "failed",
+                "expected": "element_value_equals",
+                "expected_value": expected_trimmed,
+                "actual_value": actual_value,
+                "reason": f"Expected '{expected_trimmed}', found '{actual_value}'.",
+            }
+
+    if _has_valid_ocr_lines(after_context):
+        pattern = re.compile(rf"(?:^|\s){re.escape(expected_trimmed)}(?:\s|$)")
+        for line in after_context["ocr_lines"]:
+            if not isinstance(line, dict):
+                continue
+            line_text = line.get("text")
+            if isinstance(line_text, str) and pattern.search(line_text.strip()):
+                return {
+                    "status": "verified",
+                    "expected": "element_value_equals",
+                    "expected_value": expected_trimmed,
+                    "evidence": "ocr",
+                }
+        if after_context["ocr_lines"]:
+            return {
+                "status": "failed",
+                "expected": "element_value_equals",
+                "expected_value": expected_trimmed,
+                "reason": f"Exact value '{expected_trimmed}' was not found.",
+            }
+
+    return {
+        "status": "uncertain",
+        "expected": "element_value_equals",
+        "expected_value": expected_trimmed,
+        "reason": "Unable to read element value from UIA or OCR.",
     }
 
 
@@ -592,6 +701,7 @@ def verify_screen_change(before_context, after_context):
                 continue
             element_text = element.get("text")
             text_value = element_text.strip() if isinstance(element_text, str) else ""
+            attrs = element.get("attributes") if isinstance(element.get("attributes"), dict) else {}
             signatures.add(
                 (
                     element.get("element_type"),
@@ -600,6 +710,8 @@ def verify_screen_change(before_context, after_context):
                     bounds.get("y"),
                     bounds.get("width"),
                     bounds.get("height"),
+                    attrs.get("is_focused"),
+                    attrs.get("value"),
                 )
             )
         return signatures

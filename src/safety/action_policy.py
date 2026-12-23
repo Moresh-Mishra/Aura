@@ -4,6 +4,11 @@ from src.verification.action_request import ActionRequest
 # Actions that can execute without an additional confirmation
 AUTO_ALLOWED_ACTIONS = {
     "scroll",
+    "hover",
+    "arrow_up",
+    "arrow_down",
+    "wait_for",
+    "show_desktop",
     "open_application",
     "launch_application",
     "activate_window",
@@ -19,6 +24,7 @@ CONFIRMATION_REQUIRED_ACTIONS = {
     "press_key",
     "hotkey",
     "drag",
+    "navigate_url",
 }
 
 # Permanently prohibited operation types

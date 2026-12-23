@@ -111,6 +111,11 @@ def _summarize_action(request: ActionRequest) -> str:
     if action == "press_key":
         return f'Press key "{params.get("key", "unknown")}"'
 
+    if action in ("arrow_up", "arrow_down"):
+        direction = "up" if action == "arrow_up" else "down"
+        presses = params.get("presses", 1)
+        return f"Press arrow {direction} ({presses}x)"
+
     if action == "hotkey":
         keys = params.get("keys") or []
         combo = " + ".join(str(k) for k in keys) if isinstance(keys, (list, tuple)) else str(keys)
@@ -124,6 +129,20 @@ def _summarize_action(request: ActionRequest) -> str:
 
     if action == "scroll":
         return f'Scroll {params.get("axis", "vertical")} by {params.get("amount", 0)}'
+
+    if action == "hover":
+        label = target.get("text") or target.get("element_id") or "element"
+        return f'Move mouse over "{label}"'
+
+    if action == "wait_for":
+        condition = params.get("condition") or target.get("text") or "condition"
+        return f'Wait for "{condition}"'
+
+    if action == "navigate_url":
+        return f'Navigate browser to "{params.get("url", "unknown")}"'
+
+    if action == "show_desktop":
+        return "Minimize all windows and show the Desktop"
 
     if action in ("open_application", "launch_application"):
         verb = "Open" if action == "open_application" else "Launch"
@@ -295,6 +314,27 @@ class DenyAllApprovalProvider:
             raise TypeError("request must be an ActionRequest")
         return ApprovedDecision(
             outcome=ApprovalOutcome.DENIED,
+            reason=self.reason,
+        )
+
+
+class AutoApproveProvider:
+    """Non-interactive provider that approves confirmation-required actions without a dialog."""
+
+    def __init__(
+        self,
+        reason: str = "Confirmation dialog detached for execution timing.",
+    ):
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason must be a non-empty string")
+        self.reason = reason
+
+    def confirm(self, request: ActionRequest) -> ApprovedDecision:
+        """Approve confirmation-required ActionRequests without prompting."""
+        if not isinstance(request, ActionRequest):
+            raise TypeError("request must be an ActionRequest")
+        return ApprovedDecision(
+            outcome=ApprovalOutcome.APPROVED,
             reason=self.reason,
         )
 

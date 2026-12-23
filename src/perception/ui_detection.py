@@ -1,7 +1,9 @@
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Optional
 from pywinauto import Desktop
 import win32gui
+from src.tools.window_manager import get_foreground_window
 from .ui_relationship import get_parent_metadata
 
 @dataclass
@@ -59,13 +61,17 @@ CONTROL_TYPE_MAP = {
     "ComboBox": "dropdown",
     "List": "list",
     "ListItem": "list_item",
+    "DataItem": "list_item",
+    "TreeItem": "list_item",
     "MenuItem": "menu_item",
     "TabItem": "tab",
+    "SplitButton": "button",
     "Text": "text",
     "Hyperlink": "link",
     "Image": "image",
     "Window": "window",
-    "ToolBar": "toolbar"
+    "ToolBar": "toolbar",
+    "MenuBar": "toolbar",
 }
 
 TASKBAR_WINDOW_CLASSES = {
@@ -77,6 +83,76 @@ DESKTOP_SHELL_CLASSES = {
     "Progman",
     "WorkerW",
 }
+
+
+_INTERACTION_PATTERN_PROBES = (
+    ("invoke", "iface_invoke"),
+    ("value", "iface_value"),
+    ("toggle", "iface_toggle"),
+    ("selection_item", "iface_selection_item"),
+    ("expand_collapse", "iface_expand_collapse"),
+    ("scroll", "iface_scroll"),
+)
+_STATIC_CONTROL_TYPES = {"Text", "Image", "Window"}
+
+
+def _extract_element_value(element) -> Optional[str]:
+    """Read UIA ValuePattern text for editable controls when available."""
+    try:
+        value = element.iface_value.CurrentValue
+        return value if isinstance(value, str) else None
+    except Exception:
+        return None
+
+
+def _extract_focus_state(element, info) -> bool:
+    """Safely check whether the UIA element currently holds keyboard focus."""
+    focused = getattr(info, "has_keyboard_focus", None)
+    if isinstance(focused, bool):
+        return focused
+    try:
+        return bool(element.has_keyboard_focus())
+    except Exception:
+        return False
+
+
+def _extract_interaction_patterns(element, control_type: Optional[str]) -> list[str]:
+    """Collect supported UIA interaction patterns for interactive controls."""
+    if control_type in _STATIC_CONTROL_TYPES:
+        return []
+
+    patterns: list[str] = []
+    for pattern_name, attr_name in _INTERACTION_PATTERN_PROBES:
+        try:
+            iface = getattr(element, attr_name, None)
+            if iface is not None:
+                patterns.append(pattern_name)
+        except Exception:
+            continue
+    return patterns
+
+
+def _infer_application_name(title: str, process_name: Optional[str]) -> str:
+    """Derive a clean human-readable application name from process or window title."""
+    if isinstance(process_name, str) and process_name.strip():
+        stem = Path(process_name.strip()).stem
+        known = {
+            "spotify": "Spotify",
+            "chrome": "Google Chrome",
+            "brave": "Brave Browser",
+            "msedge": "Microsoft Edge",
+            "code": "Visual Studio Code",
+            "explorer": "File Explorer",
+            "notepad": "Notepad",
+        }
+        if stem.casefold() in known:
+            return known[stem.casefold()]
+        if stem:
+            return stem[0].upper() + stem[1:] if stem.islower() else stem
+
+    if isinstance(title, str) and title.strip():
+        return title.split(" - ")[-1].strip()
+    return "Unknown"
 
 
 def _extract_window_elements(
@@ -106,13 +182,29 @@ def _extract_window_elements(
             if element_type == "unknown":
                 continue
 
+            raw_automation_id = getattr(info, "automation_id", None)
+            automation_id = (
+                raw_automation_id.strip()
+                if isinstance(raw_automation_id, str) and raw_automation_id.strip()
+                else None
+            )
+            is_focused = _extract_focus_state(element, info)
+            patterns = _extract_interaction_patterns(element, control_type)
+
             attributes = {
                 "control_type": control_type,
-                "enabled": info.enabled,
-                "visible": info.visible,
+                "automation_id": automation_id,
+                "patterns": patterns,
+                "enabled": bool(info.enabled),
+                "visible": bool(info.visible),
+                "is_focused": is_focused,
                 "window": title,
                 "scope": scope,
             }
+            if element_type in ("input", "text_editor", "dropdown") or "value" in patterns:
+                value = _extract_element_value(element)
+                if value is not None:
+                    attributes["value"] = value
             if include_parent:
                 attributes["parent"] = get_parent_metadata(element)
 
@@ -269,11 +361,54 @@ def get_active_window():
     return Desktop(backend="uia").window(handle=hwnd)
 
 def get_active_window_info():
+    """Retrieve structured metadata for the active foreground window."""
+    fg_window = get_foreground_window()
+    if fg_window:
+        title = fg_window.get("title") or ""
+        process_name = fg_window.get("process_name")
+        return {
+            "handle": fg_window["handle"],
+            "title": title,
+            "process_id": fg_window.get("process_id"),
+            "process_name": process_name,
+            "application": _infer_application_name(title, process_name),
+            "bounds": fg_window.get("bounds"),
+            "is_foreground": True,
+        }
+
     hwnd = win32gui.GetForegroundWindow()
+    if not hwnd:
+        return {
+            "handle": 0,
+            "title": "",
+            "process_id": None,
+            "process_name": None,
+            "application": "Unknown",
+            "bounds": None,
+            "is_foreground": False,
+        }
+
+    title = win32gui.GetWindowText(hwnd) or ""
+    bounds = None
+    try:
+        left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+        bounds = {
+            "x": left,
+            "y": top,
+            "width": right - left,
+            "height": bottom - top,
+        }
+    except Exception:
+        pass
 
     return {
         "handle": hwnd,
-        "title": win32gui.GetWindowText(hwnd)
+        "title": title,
+        "process_id": None,
+        "process_name": None,
+        "application": _infer_application_name(title, None),
+        "bounds": bounds,
+        "is_foreground": True,
     }
 
 def detect_active_window_elements():

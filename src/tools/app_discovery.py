@@ -37,7 +37,22 @@ APP_ALIASES = {
     "vscode": {
         "executables": ["code.exe"],
         "names": ["Visual Studio Code", "VS Code"]
-    }
+    },
+
+    "spotify": {
+        "executables": ["Spotify.exe"],
+        "names": ["Spotify", "Spotify Free", "Spotify Premium"]
+    },
+
+    "chrome": {
+        "executables": ["chrome.exe"],
+        "names": ["Google Chrome", "Chrome"]
+    },
+
+    "googlechrome": {
+        "executables": ["chrome.exe"],
+        "names": ["Google Chrome", "Chrome"]
+    },
 }
 
 

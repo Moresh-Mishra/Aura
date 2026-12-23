@@ -1,9 +1,12 @@
+import json
+import time
+from collections import Counter
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Optional, Protocol
 
 from src.perception.screen_context import get_screen_context
-from src.safety.approval import ApprovalProvider
+from src.safety.approval import ApprovalProvider, AutoApproveProvider
 from src.tools.controller import execute_action
 from src.verification.action_request import ActionRequest, ExpectedOutcome
 
@@ -53,6 +56,7 @@ class PlannerDecision:
     done: bool = False
     steps: list[PlanStep] = field(default_factory=list)
     reason: str = ""
+    done_after_batch: bool = False
 
     def __post_init__(self):
         if not isinstance(self.done, bool):
@@ -64,6 +68,8 @@ class PlannerDecision:
                 raise TypeError("All steps must be PlanStep objects.")
         if not isinstance(self.reason, str):
             raise TypeError("reason must be a string.")
+        if not isinstance(self.done_after_batch, bool):
+            raise TypeError("done_after_batch must be a boolean.")
 
 
 @dataclass
@@ -80,6 +86,9 @@ class TaskState:
     history: list[dict[str, Any]] = field(default_factory=list)
     last_context_summary: dict[str, Any] = field(default_factory=dict)
     stop_reason: str = ""
+    parse_seconds: float = 0.0
+    elapsed_seconds: float = 0.0
+    total_seconds: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -93,6 +102,9 @@ class TaskState:
             "history": self.history,
             "last_context_summary": self.last_context_summary,
             "stop_reason": self.stop_reason,
+            "parse_seconds": self.parse_seconds,
+            "elapsed_seconds": self.elapsed_seconds,
+            "total_seconds": self.total_seconds,
         }
 
 
@@ -166,6 +178,7 @@ def request_next_batch(
             done=decision.done,
             steps=bounded_steps,
             reason=decision.reason,
+            done_after_batch=decision.done_after_batch,
         ),
         None,
     )
@@ -255,10 +268,26 @@ def _validate_loop_limits(
             raise ValueError(f"{name} must be a positive integer.")
 
 
+def _step_signature(step: PlanStep) -> str:
+    """Build a snapshot-independent step signature to detect stuck loops."""
+    target_meta = {
+        k: v
+        for k, v in (step.request.target or {}).items()
+        if k not in ("element_id", "bounds")
+    }
+    params_meta = step.request.parameters or {}
+    return (
+        f"{step.request.action}|"
+        f"{json.dumps(target_meta, sort_keys=True, default=str)}|"
+        f"{json.dumps(params_meta, sort_keys=True, default=str)}"
+    )
+
+
 def _record_step_history(
     task_state: TaskState,
     step: PlanStep,
     report: dict[str, Any],
+    duration_seconds: float = 0.0,
 ) -> None:
     """Append a structured execution record to TaskState.history."""
     task_state.history.append(
@@ -267,10 +296,31 @@ def _record_step_history(
             "step_id": step.step_id,
             "description": step.description,
             "action": step.request.action,
+            "target": step.request.target,
             "step_status": step.status,
+            "duration_seconds": duration_seconds,
             "execution": report.get("execution"),
             "verification": report.get("verification"),
         }
+    )
+
+
+def _print_step_trace(
+    batch_number: int,
+    step: PlanStep,
+    report: dict[str, Any],
+    duration_seconds: float,
+) -> None:
+    exec_info = report.get("execution") or {}
+    ver_info = report.get("verification") or {}
+    action_info = report.get("action") or {}
+    coords = action_info.get("coordinates")
+    coord_str = f" @({coords['x']},{coords['y']})" if isinstance(coords, dict) else ""
+    print(
+        f"[Batch {batch_number}] {step.request.action}{coord_str} | "
+        f"{step.description} -> {step.status} ({duration_seconds:.3f}s) | "
+        f"exec={exec_info.get('status')} ver={ver_info.get('status')}"
+        + (f" ({exec_info.get('reason')})" if exec_info.get("reason") else "")
     )
 
 
@@ -278,13 +328,16 @@ def run_agent_loop(
     goal: str,
     planner: Planner,
     *,
-    batch_size: int = 3,
+    batch_size: int = 5,
     max_steps: int = 20,
     max_replans: int = 5,
     max_consecutive_failures: int = 3,
+    max_repeated_steps: int = 3,
     observer: Callable[[], dict[str, Any]] = get_screen_context,
     executor: Callable[..., dict[str, Any]] = execute_action,
     approval_provider: Optional[ApprovalProvider] = None,
+    require_confirmation: bool = False,
+    verbose: bool = False,
 ) -> TaskState:
     """
     Run Aura's Observe -> Plan (in batches) -> Execute -> Verify -> Repeat loop
@@ -296,310 +349,240 @@ def run_agent_loop(
         max_replans,
         max_consecutive_failures,
     )
+    if not isinstance(require_confirmation, bool):
+        raise TypeError("require_confirmation must be a boolean.")
+    if isinstance(max_repeated_steps, bool) or not isinstance(max_repeated_steps, int) or max_repeated_steps < 2:
+        raise ValueError("max_repeated_steps must be an integer >= 2.")
+
+    active_approval_provider = approval_provider
+    if active_approval_provider is None and not require_confirmation:
+        active_approval_provider = AutoApproveProvider()
 
     state = create_task_state(goal)
+    repeat_counts: Counter[str] = Counter()
+    loop_start = time.perf_counter()
 
-    while state.step_count < max_steps:
-        # 1. Observe latest desktop context
-        context, obs_error = observe_screen(observer=observer)
-        if obs_error is not None or context is None:
-            state.status = TaskStatus.FAILED
-            state.stop_reason = obs_error or "Unable to observe screen."
-            return state
-
-        state.last_context_summary = _summarize_context(context)
-
-        # 2. Plan next batch (or detect goal completion)
-        decision, plan_error = request_next_batch(
-            planner,
-            state,
-            context,
-            batch_size=batch_size,
-        )
-        if plan_error is not None or decision is None:
-            state.status = TaskStatus.FAILED
-            state.stop_reason = plan_error or "Planning failed."
-            return state
-
-        if decision.done:
-            state.current_batch = []
-            state.status = TaskStatus.COMPLETED
-            state.stop_reason = decision.reason or "User goal completed."
-            return state
-
-        if not decision.steps:
-            state.current_batch = []
-            state.status = TaskStatus.STOPPED
-            state.stop_reason = decision.reason or "Planner returned no further steps."
-            return state
-
-        state.batch_number += 1
-        state.current_batch = decision.steps
-
-        # 3. Execute & 4. Verify each step in the batch
-        needs_replan = False
-        for step in state.current_batch:
-            if state.step_count >= max_steps:
-                state.status = TaskStatus.STOPPED
-                state.stop_reason = f"Reached max_steps limit ({max_steps})."
+    try:
+        while state.step_count < max_steps:
+            # 1. Observe latest desktop context
+            context, obs_error = observe_screen(observer=observer)
+            if obs_error is not None or context is None:
+                state.status = TaskStatus.FAILED
+                state.stop_reason = obs_error or "Unable to observe screen."
                 return state
 
-            report = execute_plan_step(
-                step,
-                executor=executor,
-                approval_provider=approval_provider,
+            state.last_context_summary = _summarize_context(context)
+
+            # 2. Plan next batch (or detect goal completion)
+            decision, plan_error = request_next_batch(
+                planner,
+                state,
+                context,
+                batch_size=batch_size,
             )
-            state.step_count += 1
-            _record_step_history(state, step, report)
+            if plan_error is not None or decision is None:
+                state.status = TaskStatus.FAILED
+                state.stop_reason = plan_error or "Planning failed."
+                return state
 
-            directive, reason = evaluate_step_outcome(report)
+            if decision.done:
+                state.current_batch = []
+                state.status = TaskStatus.COMPLETED
+                state.stop_reason = decision.reason or "User goal completed."
+                return state
 
-            if directive == "continue":
-                state.consecutive_failures = 0
+            if not decision.steps:
+                state.current_batch = []
+                state.status = TaskStatus.STOPPED
+                state.stop_reason = decision.reason or "Planner returned no further steps."
+                return state
+
+            state.batch_number += 1
+            state.current_batch = decision.steps
+
+            # 3. Execute & 4. Verify each step in the batch
+            needs_replan = False
+            for step in state.current_batch:
+                if state.step_count >= max_steps:
+                    state.status = TaskStatus.STOPPED
+                    state.stop_reason = f"Reached max_steps limit ({max_steps})."
+                    return state
+
+                sig = _step_signature(step)
+                repeat_counts[sig] += 1
+                if repeat_counts[sig] >= max_repeated_steps:
+                    state.status = TaskStatus.STOPPED
+                    state.stop_reason = (
+                        f"Stopped after repeating identical action '{step.request.action}' "
+                        f"{repeat_counts[sig]} times without progress."
+                    )
+                    return state
+
+                step_start = time.perf_counter()
+                report = execute_plan_step(
+                    step,
+                    executor=executor,
+                    approval_provider=active_approval_provider,
+                )
+                step_duration = round(time.perf_counter() - step_start, 3)
+                state.step_count += 1
+                _record_step_history(
+                    state,
+                    step,
+                    report,
+                    duration_seconds=step_duration,
+                )
+                if verbose:
+                    _print_step_trace(
+                        state.batch_number,
+                        step,
+                        report,
+                        step_duration,
+                    )
+
+                directive, reason = evaluate_step_outcome(report)
+
+                if directive == "continue":
+                    state.consecutive_failures = 0
+                    continue
+
+                if directive == "fail":
+                    state.status = TaskStatus.FAILED
+                    state.stop_reason = reason
+                    return state
+
+                if directive == "stop":
+                    state.status = TaskStatus.STOPPED
+                    state.stop_reason = reason
+                    return state
+
+                # 5. Re-plan on failure or uncertain/unverified outcome
+                state.consecutive_failures += 1
+                if state.consecutive_failures >= max_consecutive_failures:
+                    state.status = TaskStatus.FAILED
+                    state.stop_reason = (
+                        f"Stopped after {state.consecutive_failures} consecutive "
+                        f"step failures: {reason}"
+                    )
+                    return state
+
+                state.replan_count += 1
+                if state.replan_count > max_replans:
+                    state.status = TaskStatus.STOPPED
+                    state.stop_reason = (
+                        f"Exceeded max_replans limit ({max_replans}): {reason}"
+                    )
+                    return state
+
+                needs_replan = True
+                break
+
+            # 6. Repeat: either re-plan immediately, finish if batch completed goal, or re-observe
+            if needs_replan:
                 continue
-
-            if directive == "fail":
-                state.status = TaskStatus.FAILED
-                state.stop_reason = reason
+            if decision.done_after_batch:
+                state.current_batch = []
+                state.status = TaskStatus.COMPLETED
+                state.stop_reason = decision.reason or "User goal completed."
                 return state
 
-            if directive == "stop":
-                state.status = TaskStatus.STOPPED
-                state.stop_reason = reason
-                return state
+        state.status = TaskStatus.STOPPED
+        state.stop_reason = f"Reached max_steps limit ({max_steps})."
+        return state
+    finally:
+        state.elapsed_seconds = round(time.perf_counter() - loop_start, 3)
+        state.total_seconds = state.elapsed_seconds
 
-            # 5. Re-plan on failure or uncertain/unverified outcome
-            state.consecutive_failures += 1
-            if state.consecutive_failures >= max_consecutive_failures:
-                state.status = TaskStatus.FAILED
-                state.stop_reason = (
-                    f"Stopped after {state.consecutive_failures} consecutive "
-                    f"step failures: {reason}"
-                )
-                return state
 
-            state.replan_count += 1
-            if state.replan_count > max_replans:
-                state.status = TaskStatus.STOPPED
-                state.stop_reason = (
-                    f"Exceeded max_replans limit ({max_replans}): {reason}"
-                )
-                return state
+def run_task(
+    user_goal: str,
+    *,
+    llm_client: Optional[Any] = None,
+    batch_size: int = 5,
+    max_steps: int = 20,
+    max_replans: int = 5,
+    max_consecutive_failures: int = 3,
+    observer: Callable[[], dict[str, Any]] = get_screen_context,
+    executor: Callable[..., dict[str, Any]] = execute_action,
+    approval_provider: Optional[ApprovalProvider] = None,
+    require_confirmation: bool = False,
+    planning_mode: str = "ui",
+    verbose: bool = False,
+) -> TaskState:
+    """
+    Execute a natural-language task via either:
+    - planning_mode="ui" (default): Stage 1-6 closed-loop foreground UIA + LLM reasoning
+    - planning_mode="batch": upfront LLM task parsing + heuristic batch planning
+    """
+    from src.planner.batch_planner import BatchPlanner
+    from src.planner.groq_client import GroqLLMClient
+    from src.planner.task_parser import parse_task
+    from src.planner.ui_planner import UIPlanner
 
-            needs_replan = True
-            break
+    if planning_mode not in ("ui", "batch"):
+        raise ValueError("planning_mode must be 'ui' or 'batch'.")
 
-        # 6. Repeat: either re-plan immediately or observe and plan the next batch
-        if needs_replan:
-            continue
+    task_start = time.perf_counter()
+    client = llm_client if llm_client is not None else GroqLLMClient()
 
-    state.status = TaskStatus.STOPPED
-    state.stop_reason = f"Reached max_steps limit ({max_steps})."
+    if planning_mode == "ui":
+        parse_duration = 0.0
+        goal_text = user_goal.strip() if isinstance(user_goal, str) else ""
+        if not goal_text:
+            raise ValueError("User goal must be a non-empty string.")
+        planner: Planner = UIPlanner(client)
+    else:
+        parse_start = time.perf_counter()
+        parsed_task = parse_task(user_goal, client)
+        parse_duration = round(time.perf_counter() - parse_start, 3)
+        goal_text = parsed_task.goal
+        planner = BatchPlanner(parsed_task)
+
+    state = run_agent_loop(
+        goal_text,
+        planner,
+        batch_size=batch_size,
+        max_steps=max_steps,
+        max_replans=max_replans,
+        max_consecutive_failures=max_consecutive_failures,
+        observer=observer,
+        executor=executor,
+        approval_provider=approval_provider,
+        require_confirmation=require_confirmation,
+        verbose=verbose,
+    )
+    state.parse_seconds = parse_duration
+    state.total_seconds = round(time.perf_counter() - task_start, 3)
     return state
 
 
-class _DemoGitHubSearchPlanner:
-    """Example batch planner illustrating 3-step Batch 1 + 2-step Batch 2 execution."""
-
-    _SEARCH_LABELS = (
-        "Type / to search",
-        "Search or jump to",
-        "Search GitHub",
-    )
-
-    def _build_batch_1(self) -> list[PlanStep]:
-        return [
-            PlanStep(
-                step_id="step_1",
-                description="Open Brave",
-                request=ActionRequest(
-                    action="open_application",
-                    parameters={"application": "brave", "settle_seconds": 1.5},
-                    expected_outcome=ExpectedOutcome(kind="screen_changed"),
-                ),
-            ),
-            PlanStep(
-                step_id="step_2",
-                description="Focus address bar",
-                request=ActionRequest(
-                    action="hotkey",
-                    parameters={"keys": ["ctrl", "l"], "settle_seconds": 0.3},
-                ),
-            ),
-            PlanStep(
-                step_id="step_3",
-                description="Navigate to GitHub",
-                request=ActionRequest(
-                    action="type_text",
-                    parameters={
-                        "text": "https://github.com",
-                        "press_enter": True,
-                        "settle_seconds": 4.0,
-                    },
-                    expected_outcome=ExpectedOutcome(kind="screen_changed"),
-                ),
-            ),
-        ]
-
-    def _find_github_search_target(
-        self,
-        screen_context: dict[str, Any],
-    ) -> Optional[dict[str, Any]]:
-        """Look for GitHub's search control in UIA elements or OCR."""
-        ui_elements = screen_context.get("ui_elements", [])
-        for label in self._SEARCH_LABELS:
-            matches = [
-                elem
-                for elem in ui_elements
-                if isinstance(elem, dict)
-                and isinstance(elem.get("text"), str)
-                and label.casefold() in elem["text"].casefold()
-                and elem.get("attributes", {}).get("scope") != "taskbar"
-            ]
-            if len(matches) == 1:
-                return {
-                    "text": matches[0]["text"],
-                    "element_type": matches[0].get("element_type"),
-                }
-        return None
-
-    def _build_locate_search_step(
-        self,
-        task_state: TaskState,
-        screen_context: dict[str, Any],
-    ) -> PlanStep:
-        """Click GitHub's search control if visible, or re-plan with '/' shortcut."""
-        previous_click_failed = any(
-            entry["step_id"] == "step_4" and entry["step_status"] != "succeeded"
-            for entry in task_state.history
-        )
-        if not previous_click_failed:
-            target = self._find_github_search_target(screen_context)
-            if target is not None:
-                return PlanStep(
-                    step_id="step_4",
-                    description="Locate search field",
-                    request=ActionRequest(
-                        action="click",
-                        target=target,
-                        parameters={"settle_seconds": 0.6},
-                    ),
-                )
-
-        return PlanStep(
-            step_id="step_4",
-            description="Locate search field via '/' shortcut",
-            request=ActionRequest(
-                action="press_key",
-                parameters={"key": "/", "settle_seconds": 0.8},
-            ),
-        )
-
-    def _build_search_step(self) -> PlanStep:
-        return PlanStep(
-            step_id="step_5",
-            description="Search for Aura",
-            request=ActionRequest(
-                action="type_text",
-                parameters={
-                    "text": "Aura",
-                    "press_enter": True,
-                    "settle_seconds": 3.5,
-                },
-                expected_outcome=ExpectedOutcome(
-                    kind="text_present",
-                    expected_value="Aura",
-                ),
-            ),
-        )
-
-    def plan_next_batch(
-        self,
-        task_state: TaskState,
-        screen_context: dict[str, Any],
-        batch_size: int = 3,
-    ) -> PlannerDecision:
-        completed_ids = {
-            entry["step_id"]
-            for entry in task_state.history
-            if entry["step_status"] == "succeeded"
-        }
-
-        if len(completed_ids) < 3:
-            remaining_batch_1 = [
-                step
-                for step in self._build_batch_1()
-                if step.step_id not in completed_ids
-            ]
-            return PlannerDecision(
-                done=False,
-                steps=remaining_batch_1[:batch_size],
-            )
-
-        remaining_batch_2 = []
-        if "step_4" not in completed_ids:
-            remaining_batch_2.append(
-                self._build_locate_search_step(task_state, screen_context)
-            )
-        if "step_5" not in completed_ids:
-            remaining_batch_2.append(self._build_search_step())
-
-        if not remaining_batch_2:
-            return PlannerDecision(
-                done=True,
-                reason="All planned batches completed.",
-            )
-
-        return PlannerDecision(
-            done=False,
-            steps=remaining_batch_2[:batch_size],
-        )
 
 
 if __name__ == "__main__":
-    # --- Mock dry-run (commented out after verification) ---
-    # def _mock_observer() -> dict[str, Any]:
-    #     return {
-    #         "active_window": {"handle": 1, "title": "Brave"},
-    #         "ui_elements": [],
-    #         "ocr_lines": [{"text": "GitHub Aura"}],
-    #     }
-    #
-    # def _mock_executor(request: ActionRequest, approval_provider=None) -> dict[str, Any]:
-    #     verification = (
-    #         {"status": "verified"}
-    #         if request.expected_outcome is not None
-    #         else {"status": "not_requested"}
-    #     )
-    #     return {
-    #         "permission": {"decision": "allowed", "action": request.action},
-    #         "execution": {"status": "succeeded", "action": request.action},
-    #         "action": {"action": request.action, "success": True},
-    #         "verification": verification,
-    #     }
-    #
-    # final_state = run_agent_loop(
-    #     "Open Brave and search GitHub for Aura.",
-    #     _DemoGitHubSearchPlanner(),
-    #     batch_size=3,
-    #     observer=_mock_observer,
-    #     executor=_mock_executor,
-    # )
+    import sys
+    from src.agent.agent_loop import run_task as _run_task
 
-    # Live run using default get_screen_context() and execute_action()
-    final_state = run_agent_loop(
-        "Open Brave and search GitHub for Aura.",
-        _DemoGitHubSearchPlanner(),
-        batch_size=3,
+    user_goal = (
+        " ".join(sys.argv[1:]).strip()
+        if len(sys.argv) > 1
+        else "Open Brave and in a new tab open youtube and search for Aura"
     )
+
+    final_state = _run_task(user_goal, verbose=True)
 
     print("Goal:", final_state.goal)
     print("Status:", final_state.status.value)
     print("Stop reason:", final_state.stop_reason)
     print("Batches executed:", final_state.batch_number)
     print("Total steps:", final_state.step_count)
+    print(
+        f"Total time: {final_state.total_seconds:.3f}s "
+        f"(parse: {final_state.parse_seconds:.3f}s, "
+        f"execution: {final_state.elapsed_seconds:.3f}s)"
+    )
     for item in final_state.history:
         print(
             f"  [Batch {item['batch_number']}] {item['step_id']}: "
-            f"{item['description']} -> {item['step_status']}"
+            f"{item['description']} -> {item['step_status']} "
+            f"({item.get('duration_seconds', 0.0):.3f}s)"
         )

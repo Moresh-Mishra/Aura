@@ -3,13 +3,12 @@ import os
 import subprocess
 
 from pathlib import Path
-from .app_discovery import discover_application
-from .app_discovery import discover_application
-from .window_manager import list_open_windows
+from .app_discovery import discover_application, normalize_name
 import time
 
 from .window_manager import (
     list_open_windows,
+    find_windows_by_title,
     activate_window,
     get_foreground_window
 )
@@ -73,12 +72,39 @@ def launch_application(application_name, arguments=None):
         "discovery_sources": discovery["selected"]["sources"],
         "success": True
     }
+def _match_windows_by_app_name(application_name: str, windows: list[dict]) -> list[dict]:
+    """Fallback matching of visible windows via predeveloped title and name helpers."""
+    if not isinstance(application_name, str) or not application_name.strip():
+        return []
+
+    title_matches = find_windows_by_title(application_name, windows=windows)
+    if title_matches:
+        return title_matches
+
+    norm_query = normalize_name(application_name)
+    return [
+        window
+        for window in windows
+        if window.get("process_name")
+        and normalize_name(Path(window["process_name"]).stem) == norm_query
+    ]
+
+
 def find_running_application(application_name):
 
     # 1. Discover the installed application
     discovery = discover_application(application_name)
+    windows = list_open_windows()
 
     if discovery["status"] != "found":
+        title_matches = _match_windows_by_app_name(application_name, windows)
+        if title_matches:
+            return {
+                "application": application_name,
+                "executable_path": title_matches[0].get("executable_path"),
+                "status": "running",
+                "windows": title_matches,
+            }
         return {
             "status": discovery["status"],
             "application": application_name,
@@ -91,10 +117,7 @@ def find_running_application(application_name):
         )
     )
 
-    # 2. Retrieve currently open windows
-    windows = list_open_windows()
-
-    # 3. Match windows to the discovered executable
+    # 2. Match open windows to the discovered executable (with title/process fallback)
     matching_windows = []
 
     for window in windows:
@@ -110,6 +133,9 @@ def find_running_application(application_name):
 
         if window_path == executable_path:
             matching_windows.append(window)
+
+    if not matching_windows:
+        matching_windows = _match_windows_by_app_name(application_name, windows)
 
     # 4. Return application status
     return {
